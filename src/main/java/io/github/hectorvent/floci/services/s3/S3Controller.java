@@ -46,13 +46,15 @@ public class S3Controller {
     private final S3Service s3Service;
     private final S3SelectService s3SelectService;
     private final RegionResolver regionResolver;
+    private final PresignedPostPolicy presignedPostPolicy;
 
     @Inject
     public S3Controller(S3Service s3Service, S3SelectService s3SelectService,
-                        RegionResolver regionResolver) {
+                        RegionResolver regionResolver, PresignedPostPolicy presignedPostPolicy) {
         this.s3Service = s3Service;
         this.s3SelectService = s3SelectService;
         this.regionResolver = regionResolver;
+        this.presignedPostPolicy = presignedPostPolicy;
     }
 
     // --- Bucket operations ---
@@ -418,22 +420,131 @@ public class S3Controller {
         }
     }
 
-    // --- Batch Delete (DeleteObjects) ---
+    // --- Batch Delete (DeleteObjects) & Presigned POST Upload ---
 
     @POST
     @Path("/{bucket}")
     @Produces(MediaType.APPLICATION_XML)
     public Response handleBucketPost(@PathParam("bucket") String bucket,
+                                      @HeaderParam("Content-Type") String contentType,
                                       @Context UriInfo uriInfo,
                                       byte[] body) {
         try {
             if (hasQueryParam(uriInfo, "delete")) {
                 return handleDeleteObjects(bucket, body);
             }
+            if (contentType != null && contentType.toLowerCase().contains("multipart/form-data")) {
+                return handlePresignedPost(bucket, contentType, body);
+            }
             return xmlErrorResponse(new AwsException("InvalidArgument",
                     "POST on bucket requires ?delete parameter.", 400));
         } catch (AwsException e) {
             return xmlErrorResponse(e);
+        }
+    }
+
+    /**
+     * Handle S3 Presigned POST (browser-based form upload).
+     * The request is multipart/form-data with fields: key, policy, x-amz-credential,
+     * x-amz-algorithm, x-amz-date, x-amz-signature, Content-Type, and file.
+     */
+    private Response handlePresignedPost(String bucket, String contentType, byte[] body) {
+        MultipartFormParser parsed = MultipartFormParser.parse(body, contentType);
+        Map<String, String> fields = parsed.getFields();
+
+        // Validate policy if present
+        presignedPostPolicy.validate(fields, bucket);
+
+        // Extract the key from form fields
+        String key = fields.get("key");
+        if (key == null) {
+            throw new AwsException("InvalidArgument",
+                    "Bucket POST must contain a field named 'key'.", 400);
+        }
+
+        // Use Content-Type from form fields, fall back to file content type
+        String objectContentType = fields.get("Content-Type");
+        if (objectContentType == null) {
+            objectContentType = parsed.getFileContentType();
+        }
+        if (objectContentType == null) {
+            objectContentType = "application/octet-stream";
+        }
+
+        // Validate content-length-range if specified in policy
+        validateContentLengthRange(fields, parsed.getFileContent());
+
+        S3Object obj = s3Service.putObject(bucket, key, parsed.getFileContent(),
+                objectContentType, null);
+
+        // AWS S3 POST returns 204 by default, or redirect if success_action_redirect is set
+        String redirect = fields.get("success_action_redirect");
+        if (redirect != null && !redirect.isEmpty()) {
+            String location = redirect
+                    + (redirect.contains("?") ? "&" : "?")
+                    + "bucket=" + bucket + "&key=" + key + "&etag=" + obj.getETag();
+            return Response.status(303)
+                    .header("Location", location)
+                    .header("ETag", obj.getETag())
+                    .build();
+        }
+
+        String statusStr = fields.get("success_action_status");
+        int status = 204;
+        if ("200".equals(statusStr)) {
+            status = 200;
+        } else if ("201".equals(statusStr)) {
+            // Return XML response with bucket, key, ETag, location
+            String xml = new XmlBuilder()
+                    .raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+                    .start("PostResponse")
+                    .elem("Bucket", bucket)
+                    .elem("Key", key)
+                    .elem("ETag", obj.getETag())
+                    .end("PostResponse")
+                    .build();
+            return Response.status(201)
+                    .entity(xml)
+                    .type(MediaType.APPLICATION_XML)
+                    .header("ETag", obj.getETag())
+                    .build();
+        }
+
+        return Response.status(status)
+                .header("ETag", obj.getETag())
+                .build();
+    }
+
+    private void validateContentLengthRange(Map<String, String> fields, byte[] fileContent) {
+        String policyB64 = fields.get("policy");
+        if (policyB64 == null) {
+            policyB64 = fields.get("Policy");
+        }
+        if (policyB64 == null) return;
+
+        try {
+            String policyJson = new String(java.util.Base64.getDecoder().decode(policyB64),
+                    StandardCharsets.UTF_8);
+            var policy = new com.fasterxml.jackson.databind.ObjectMapper().readTree(policyJson);
+            var conditions = policy.get("conditions");
+            if (conditions == null || !conditions.isArray()) return;
+
+            for (var condition : conditions) {
+                if (condition.isArray() && condition.size() == 3
+                        && "content-length-range".equals(condition.get(0).asText())) {
+                    long min = condition.get(1).asLong();
+                    long max = condition.get(2).asLong();
+                    long size = fileContent != null ? fileContent.length : 0;
+                    if (size < min || size > max) {
+                        throw new AwsException("EntityTooLarge",
+                                "Your proposed upload exceeds the maximum allowed size.", 400);
+                    }
+                }
+            }
+        } catch (AwsException e) {
+            throw e;
+        } catch (Exception e) {
+            // Ignore parse errors here; policy validation already handled
         }
     }
 
